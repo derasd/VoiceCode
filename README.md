@@ -60,7 +60,8 @@ That's it. Claude will start speaking.
 | `voice-code on` | Enable TTS |
 | `voice-code off` | Disable TTS |
 | `voice-code toggle` | Toggle TTS on/off |
-| `voice-code shutup` | Stop all audio immediately (clears queue, kills worker) |
+| `voice-code shutup` | Stop all audio immediately (clears queue, keeps the worker warm) |
+| `voice-code reset` | Stop all audio and kill the worker (next reply reloads the model) |
 | `voice-code test [text]` | Test TTS with sample text |
 | `voice-code voices` | List available voices |
 | `voice-code uninstall` | Remove hook and config, then uninstall package |
@@ -153,6 +154,11 @@ Config lives at `~/.voice-code/config.json`:
 | `azureKey` | Azure Speech resource key |
 | `kokoroVoice` | Kokoro voice name (default `af_heart`) |
 | `kokoroDtype` | Kokoro model quantization: `fp32`, `fp16`, `q8`, `q4`, `q4f16` (default `q8`) |
+| `kokoroSpeed` | Kokoro speech rate, `0.5`–`2` (default `1`) |
+| `kokoroThreads` | CPU threads for Kokoro, `1`–number of cores or `"auto"` (default `2`) |
+| `chunkChars` | Target chunk size in characters, `20`–`1000` (default `300`); smaller = faster first audio |
+| `sentenceGapMs` | Pause after a chunk ending a sentence, `0`–`2000` ms (default `200`, Linux stream only) |
+| `clauseGapMs` | Pause after a chunk ending in `,` `;` `:`, `0`–`2000` ms (default `80`, Linux stream only) |
 | `playbackDevice` | Audio device override (null = auto-detect) |
 
 Logs are written to `~/.voice-code/voice-code.log` — view with `voice-code log [n]`.
@@ -167,9 +173,11 @@ Claude Code (MessageDisplay hook)
     → spawn tts-worker.js (detached) if none is already running
         tts-worker.js
           → reads the queue, synthesizes via Gemini, Azure, or Kokoro
+            (Kokoro runs in a child process so synthesis never blocks playback)
           → pre-fetches the next sentence while the current one plays
-          → re-checks the queue after each pass for late arrivals
-          → releases its lock file and exits when the queue is empty
+          → late arrivals join the running pass, so they are pre-fetched too
+          → Linux: one continuous pacat stream per reply, clip padding trimmed
+          → stays warm for 20 min idle (VOICE_CODE_IDLE_MS), then exits
 ```
 
 1. Claude Code's `MessageDisplay` hook streams each response chunk to `tts-bridge.js` via stdin
@@ -184,7 +192,7 @@ Claude Code (MessageDisplay hook)
 
 | Platform | Backend | Notes |
 |----------|---------|-------|
-| Linux | `paplay` / `aplay` | PulseAudio or ALSA |
+| Linux | `pacat` stream, else `paplay` / `aplay` | PulseAudio or ALSA; `pacat` gives gapless playback |
 | macOS | `afplay` | Built-in |
 | Windows | PowerShell `SoundPlayer` | Built-in |
 
@@ -196,6 +204,7 @@ Detected automatically. No extra install needed.
 git clone https://github.com/VeGETz/VoiceCode.git
 cd VoiceCode
 pnpm install
+pnpm test                    # unit tests; the Kokoro tests load the real model (~20 s)
 node scripts/tts-bridge.js   # test the bridge
 ```
 
