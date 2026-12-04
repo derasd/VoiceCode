@@ -13,7 +13,7 @@
  * `voice-code shutup`) aborts the current pass without killing the worker.
  */
 
-import { readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, unlinkSync, existsSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { synthesize } from '../src/tts-client.js';
 import { playAudio } from '../src/audio-player.js';
@@ -51,9 +51,22 @@ function consumeStop() {
   return true;
 }
 
-function readQueue() {
+/**
+ * Take all queued sentences and empty the queue. Rename-then-read: a bridge
+ * appending at the same moment creates a fresh queue file instead of having
+ * its line wiped by a read-then-truncate.
+ */
+function takeQueue() {
   if (!existsSync(queueFile)) return [];
-  const content = readFileSync(queueFile, 'utf8').trim();
+  const taking = `${queueFile}.taking`;
+  try {
+    renameSync(queueFile, taking);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+  const content = readFileSync(taking, 'utf8').trim();
+  try { unlinkSync(taking); } catch {}
   return content.split('\n').filter(s => s.trim().length > 2);
 }
 
@@ -69,7 +82,7 @@ try {
     // A stop request while idle has nothing to stop — drop it.
     consumeStop();
 
-    const sentences = readQueue();
+    const sentences = takeQueue();
 
     if (sentences.length === 0) {
       if (Date.now() - idleSince > IDLE_EXIT_MS) {
@@ -82,9 +95,6 @@ try {
 
     passes++;
     log.info(COMPONENT, `Pass ${passes}: processing ${sentences.length} sentences`);
-
-    // Clear the queue file before processing (so new arrivals get added cleanly)
-    writeFileSync(queueFile, '');
 
     // Pipeline: synthesize next sentence while current one plays.
     let nextAudioPromise = null; // Promise<Buffer> for pre-fetched sentence
@@ -115,6 +125,16 @@ try {
           log.info(COMPONENT, 'Stop requested after synthesis, not playing');
           nextAudioPromise = null;
           break;
+        }
+
+        // Sentences that arrived while this pass ran join it now, so the
+        // prefetch below covers them (otherwise each new pass starts cold).
+        if (i + 1 === sentences.length) {
+          const more = takeQueue();
+          if (more.length > 0) {
+            log.info(COMPONENT, `Appending ${more.length} new sentences to pass ${passes}`);
+            sentences.push(...more);
+          }
         }
 
         const nextSentence = sentences[i + 1]?.trim();
