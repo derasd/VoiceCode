@@ -16,13 +16,13 @@
 import { readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { execSync } from 'node:child_process';
+import { execSync, execFileSync } from 'node:child_process';
 import { input, select, confirm, password } from '@inquirer/prompts';
 import { loadConfig, saveConfig, getApiKey, CONFIG_DIR } from '../src/config.js';
 import { cleanForSpeech } from '../src/text-cleaner.js';
 import { synthesize, resetClient, listVoices as fetchProviderVoices } from '../src/tts-client.js';
 import { playAudio, checkPlayback } from '../src/audio-player.js';
-import { LOG_FILE } from '../src/logger.js';
+import { LOG_FILE, log } from '../src/logger.js';
 
 const CLAUDE_SETTINGS = join(homedir(), '.claude', 'settings.json');
 const HOOK_BRIDGE_PATH = join(import.meta.dirname, '..', 'scripts', 'tts-bridge.js');
@@ -543,7 +543,43 @@ async function cmdUninstall() {
   console.log('   You can now remove the package: pnpm remove -g @vegetz/voice-code\n');
 }
 
+// Keep-warm: shutup stops speech but keeps the worker (and the
+// loaded TTS model) alive, so the next reply starts without the model load.
+// The old "kill everything" behaviour is still available as `voice-code reset`.
 function cmdShutup() {
+  const TEMP_DIR = join(tmpdir(), 'voice-code');
+  const QUEUE_FILE = join(TEMP_DIR, 'queue.txt');
+
+  const queueExisted = existsSync(QUEUE_FILE);
+  const dirExisted = existsSync(TEMP_DIR);
+
+  // 1. Drop queued sentences
+  if (queueExisted) {
+    writeFileSync(QUEUE_FILE, '');
+  }
+
+  // 2. Tell the worker to abandon the rest of its current pass
+  if (dirExisted) {
+    writeFileSync(join(TEMP_DIR, 'stop'), '');
+  }
+
+  // 3. Kill the audio player that is playing right now (paplay chunk-N.wav).
+  //    execFileSync (no shell): a `sh -c "pkill -f <pattern>"` would contain the
+  //    pattern in its own command line and could match itself.
+  let killed = 'none-playing';
+  try {
+    execFileSync('pkill', ['-f', join(TEMP_DIR, 'chunk-')], { stdio: 'ignore' });
+    killed = 'yes';
+  } catch (err) {
+    // pkill exits 1 if nothing matched; anything else is a real error
+    if (err.status !== 1) killed = `error: ${err.message}`;
+  }
+
+  log.info('shutup', 'Shutup', { tempDir: TEMP_DIR, dirExisted, queueExisted, killed, tmpdirEnv: process.env.TMPDIR ?? null });
+  console.log('🔇 Shut up.');
+}
+
+function cmdReset() {
   const TEMP_DIR = join(tmpdir(), 'voice-code');
   const QUEUE_FILE = join(TEMP_DIR, 'queue.txt');
   const LOCK_FILE = join(TEMP_DIR, 'worker.lock');
@@ -566,7 +602,7 @@ function cmdShutup() {
     try { unlinkSync(LOCK_FILE); } catch {}
   }
 
-  console.log('🔇 Shut up.');
+  console.log('🔇 Reset: worker killed, next reply reloads the model.');
 }
 
 function cmdLog(lines) {
@@ -616,6 +652,9 @@ switch (command) {
     break;
   case 'shutup':
     cmdShutup();
+    break;
+  case 'reset':
+    cmdReset();
     break;
   default:
     console.log(`
