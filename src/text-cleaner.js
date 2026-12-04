@@ -190,14 +190,33 @@ export function splitChunks(text, targetChars = 300) {
   const chunks = [];
   let current = '';
 
+  // Fast start: synthesis time grows with chunk length (~25 ms
+  // per char on CPU Kokoro), and nothing plays until the first chunk is done.
+  // So the FIRST chunk splits early, and long sentences split at clause
+  // boundaries (, ; :) instead of waiting for the next period.
+  const FIRST_SENTENCE_MIN = Math.min(25, targetChars);
+  const FIRST_CLAUSE_MIN = 40;
+  const CLAUSE_MIN = targetChars * 2;
+
   for (let i = 0; i < text.length; i++) {
     current += text[i];
 
+    const isFirst = chunks.length === 0;
+    const sentenceMin = isFirst ? FIRST_SENTENCE_MIN : targetChars;
+
     // Only consider splitting once we've reached the target length
-    if (current.length < targetChars) continue;
+    if (current.length < sentenceMin) continue;
 
     const ch = text[i];
     const next = text[i + 1];
+
+    // Priority 0: clause boundary when the chunk is getting long
+    const clauseMin = isFirst ? FIRST_CLAUSE_MIN : CLAUSE_MIN;
+    if (current.length >= clauseMin && /[,;:]/.test(ch) && next && /\s/.test(next)) {
+      chunks.push(current.trim());
+      current = '';
+      continue;
+    }
 
     // Priority 1: Sentence boundary (. ! ? followed by space/newline/end)
     if (/[.!?]/.test(ch) && (!next || /[\s\n]/.test(next))) {

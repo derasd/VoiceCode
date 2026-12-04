@@ -81,7 +81,17 @@ process.stdin.on('error', (err) => {
 });
 
 // Target chunk size in characters — balances natural speech flow vs API round-trips
-const TARGET_CHARS = 300;
+// configurable via chunkChars in ~/.voice-code/config.json.
+// Small values (~60) give roughly one sentence per chunk: "skip" then jumps one
+// sentence, and the first audio starts sooner (less to synthesize up front).
+const DEFAULT_TARGET_CHARS = 300;
+const TARGET_CHARS = (() => {
+  const raw = loadConfig().chunkChars;
+  if (raw === undefined) return DEFAULT_TARGET_CHARS;
+  if (typeof raw === 'number' && raw >= 20 && raw <= 1000) return raw;
+  log.error(COMPONENT, 'Invalid chunkChars (expected number 20-1000), using default', { value: raw, defaultChars: DEFAULT_TARGET_CHARS });
+  return DEFAULT_TARGET_CHARS;
+})();
 
 function extractAndQueue() {
   // Don't process while inside an incomplete code fence — wait for closing ```
