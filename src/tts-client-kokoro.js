@@ -29,7 +29,19 @@ export async function synthesize(text, options = {}) {
 
   log.info(COMPONENT, 'Synthesizing', { text: text.slice(0, 100), voice });
 
-  const result = await ttsInstance.generate(text, { voice });
+  // configurable speed (kokoroSpeed in ~/.voice-code/config.json).
+  // Faster speech also shortens Kokoro's pauses between sentences.
+  let speed = 1;
+  const rawSpeed = options.kokoroSpeed ?? config.kokoroSpeed;
+  if (rawSpeed !== undefined) {
+    if (typeof rawSpeed === 'number' && rawSpeed >= 0.5 && rawSpeed <= 2) {
+      speed = rawSpeed;
+    } else {
+      log.error(COMPONENT, 'Invalid kokoroSpeed (expected number 0.5-2), using 1', { value: rawSpeed });
+    }
+  }
+
+  const result = await ttsInstance.generate(text, { voice, speed });
 
   // result.audio is a Float32Array, result.sampling_rate is 24000
   const pcm16 = float32ToInt16(result.audio);
