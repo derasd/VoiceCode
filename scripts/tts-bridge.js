@@ -22,14 +22,29 @@ import { tmpdir, homedir } from 'node:os';
 
 const COMPONENT = 'bridge';
 
+// Bridge tracing: log start/end of every invocation, so a reply
+// that never gets spoken shows whether the hook fired, got data, or was killed
+// (a 'Bridge started' without 'Bridge stdin end' = killed, e.g. hook timeout).
+const BRIDGE_STARTED = Date.now();
+const stats = { deltas: 0, chars: 0, queued: 0 };
+log.info(COMPONENT, 'Bridge started', { pid: process.pid });
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => {
+    log.error(COMPONENT, `Bridge killed by ${sig} before stdin ended`, { ...stats, ms: Date.now() - BRIDGE_STARTED });
+    process.exit(1);
+  });
+}
+
 let config;
 try {
   config = loadConfig();
-} catch {
+} catch (err) {
+  log.error(COMPONENT, 'Config load failed, bridge exiting', { error: err.message });
   process.exit(0);
 }
 
 if (!config.enabled) {
+  log.info(COMPONENT, 'Voice disabled, bridge exiting');
   process.exit(0);
 }
 
@@ -53,16 +68,22 @@ process.stdin.on('data', (chunk) => {
     const parsed = JSON.parse(trimmed);
     delta = parsed.delta;
   } catch {
+    // not silent — two deltas in one read or a split delta would
+    // land here and be read out as raw JSON text.
+    log.warn(COMPONENT, 'stdin chunk is not one JSON object, using it as raw text', { chars: trimmed.length, head: trimmed.slice(0, 120) });
     delta = trimmed;
   }
 
   if (!delta) return;
 
+  stats.deltas++;
+  stats.chars += delta.length;
   buffer += delta;
   extractAndQueue();
 });
 
 process.stdin.on('end', () => {
+  log.info(COMPONENT, 'Bridge stdin end', { ...stats, leftoverChars: buffer.trim().length, ms: Date.now() - BRIDGE_STARTED });
   // Flush remaining text (skip if still inside a code block)
   if (buffer.trim() && !hasUnclosedCodeFence(buffer)) {
     const cleaned = cleanForSpeech(buffer);
@@ -112,6 +133,7 @@ function extractAndQueue() {
   for (const chunk of chunks) {
     if (chunk.length > 5) {
       log.info(COMPONENT, 'Queued', { chars: chunk.length, text: chunk.slice(0, 100) });
+      stats.queued++;
       appendFileSync(QUEUE_FILE, chunk + '\n');
     }
   }
