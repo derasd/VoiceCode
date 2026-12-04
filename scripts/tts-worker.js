@@ -15,9 +15,12 @@
 
 import { readFileSync, writeFileSync, unlinkSync, existsSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { synthesize } from '../src/tts-client.js';
 import { playAudio } from '../src/audio-player.js';
 import { log } from '../src/logger.js';
+import { loadConfig } from '../src/config.js';
+import { PcmStream, parseWav, trimSilence, pickGapMs, silence } from '../src/pcm-stream.js';
 
 const COMPONENT = 'worker';
 const queueFile = process.argv[2];
@@ -70,6 +73,56 @@ function takeQueue() {
   return content.split('\n').filter(s => s.trim().length > 2);
 }
 
+// Gapless: one pacat stream instead of one paplay per chunk.
+const STREAM_IDLE_CLOSE_MS = 1500;
+const GAP_DEFAULTS = { sentenceGapMs: 200, clauseGapMs: 80 };
+
+function readGapMs(cfg, key) {
+  const raw = cfg[key];
+  if (raw === undefined) return GAP_DEFAULTS[key];
+  if (typeof raw === 'number' && raw >= 0 && raw <= 2000) return raw;
+  log.error(COMPONENT, `Invalid ${key} (expected number 0-2000), using default`, { value: raw, defaultMs: GAP_DEFAULTS[key] });
+  return GAP_DEFAULTS[key];
+}
+
+let stream = null;
+try {
+  execFileSync('which', ['pacat'], { stdio: 'ignore' });
+  stream = new PcmStream({ tempDir: dirname(queueFile) });
+} catch {
+  log.error(COMPONENT, 'pacat not found, falling back to one paplay per chunk (slow gaps)');
+}
+
+async function playChunk(wavBuffer, text) {
+  const wav = stream ? parseWav(wavBuffer) : null;
+  if (stream && !wav) {
+    log.error(COMPONENT, 'Not a 16-bit PCM WAV, playing via fallback player', { bytes: wavBuffer.length });
+  }
+  if (!wav) {
+    if (stream) stream.close();
+    await playAudio(wavBuffer);
+    return;
+  }
+  const { sampleRate, channels } = wav;
+  const voiced = trimSilence(wav.pcm, { sampleRate, channels });
+  if (voiced.length === 0) {
+    log.warn(COMPONENT, 'Chunk is all silence, skipping', { text: text.slice(0, 80) });
+    return;
+  }
+  const cfg = loadConfig();
+  const gapMs = pickGapMs(text, { sentenceGapMs: readGapMs(cfg, 'sentenceGapMs'), clauseGapMs: readGapMs(cfg, 'clauseGapMs') });
+  const pcm = Buffer.concat([voiced, silence(gapMs, sampleRate, channels)]);
+
+  const res = await stream.play(pcm, { sampleRate, channels });
+  if (res.killed && !res.started && !existsSync(STOP_FILE)) {
+    // A skip hit the PREVIOUS chunk after this one was already buffered: play it again.
+    log.info(COMPONENT, 'Stream killed before chunk started, replaying it');
+    await stream.play(pcm, { sampleRate, channels });
+  } else if (res.killed) {
+    log.info(COMPONENT, 'Stream killed during chunk (skip/stop)');
+  }
+}
+
 // Lock holds the WORKER pid (the bridge wrote its own short-lived pid).
 writeFileSync(lockFile, String(process.pid));
 log.info(COMPONENT, 'Worker started', { queueFile, lockFile, idleExitMs: IDLE_EXIT_MS, pid: process.pid });
@@ -85,6 +138,9 @@ try {
     const sentences = takeQueue();
 
     if (sentences.length === 0) {
+      if (stream?.isOpen() && stream.msSinceEnd() > STREAM_IDLE_CLOSE_MS) {
+        stream.close();
+      }
       if (Date.now() - idleSince > IDLE_EXIT_MS) {
         log.info(COMPONENT, 'Idle timeout reached');
         break;
@@ -102,6 +158,7 @@ try {
     for (let i = 0; i < sentences.length; i++) {
       if (consumeStop()) {
         log.info(COMPONENT, 'Stop requested, dropping rest of pass', { remaining: sentences.length - i });
+        stream?.kill();
         nextAudioPromise = null;
         break;
       }
@@ -123,6 +180,7 @@ try {
         // Stop may have arrived during synthesis — don't start playing then.
         if (consumeStop()) {
           log.info(COMPONENT, 'Stop requested after synthesis, not playing');
+          stream?.kill();
           nextAudioPromise = null;
           break;
         }
@@ -147,7 +205,7 @@ try {
         }
 
         log.info(COMPONENT, `Playing ${i + 1}/${sentences.length}`);
-        await playAudio(wavBuffer);
+        await playChunk(wavBuffer, sentence);
         log.info(COMPONENT, 'Done');
       } catch (err) {
         log.error(COMPONENT, 'Error', { error: err.message, text: sentence.slice(0, 80) });
@@ -160,6 +218,7 @@ try {
 } catch (err) {
   log.error(COMPONENT, 'Fatal error', { error: err.message });
 } finally {
+  stream?.close();
   try { unlinkSync(lockFile); } catch {}
   log.info(COMPONENT, 'Worker exiting, lock released');
 }
